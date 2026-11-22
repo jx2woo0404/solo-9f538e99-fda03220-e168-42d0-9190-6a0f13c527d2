@@ -60,6 +60,16 @@
   .error { color: var(--bad); font-size: 13px; }
   ul.poss { margin: 8px 0; padding-left: 20px; }
   .hidden { display: none; }
+  .bp-ok { color: var(--ok); font-weight: 600; }
+  .bp-bad { color: var(--bad); font-weight: 600; }
+  .bp-warn { color: var(--skip); font-weight: 600; }
+  .bp-box { border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px;
+            margin-top: 10px; font-size: 13px; background: var(--bg); }
+  .bp-box table { margin-top: 6px; }
+  .bp-conflict { background: #ffebe9; border-radius: 4px; padding: 6px 10px;
+                 margin-top: 8px; font-size: 13px; }
+  .bp-conflict code { color: var(--bad); }
+  select:disabled + .muted, .checked-note { color: var(--term); }
 </style>
 </head>
 <body>
@@ -120,6 +130,35 @@
   <div class="card">
     <h2>⑤ 事件日志</h2>
     <div id="log" class="log"></div>
+  </div>
+
+  <div class="card">
+    <h2>⑥ 修复回补（把单父修复同时移植到两条未检出的本地维护分支）</h2>
+    <div class="muted" style="margin-bottom:10px">
+      只移植所选修复<strong>相对其父提交</strong>的改动；受理时记录各分支头，写入前再次核对。
+      任一分支冲突、分支头变化或无法加锁，则<strong>两条分支都不推进</strong>。
+      文件树未变的分支不产生新提交，沿用原 SHA。整个过程使用独立临时 worktree，
+      不改动当前工作区与定位 worktree。
+    </div>
+    <div class="row">
+      <div class="grow">
+        <div class="muted">修复提交（必须只有一个父提交）</div>
+        <select id="bp-fix" class="grow"></select>
+      </div>
+      <div class="grow">
+        <div class="muted">维护分支 A（须未被任何 worktree 检出）</div>
+        <select id="bp-branch-a" class="grow"></select>
+      </div>
+      <div class="grow">
+        <div class="muted">维护分支 B（须未被任何 worktree 检出）</div>
+        <select id="bp-branch-b" class="grow"></select>
+      </div>
+      <div style="align-self:flex-end">
+        <button id="bp-run" class="primary">执行回补</button>
+      </div>
+    </div>
+    <div id="bp-error" class="error"></div>
+    <div id="bp-result"></div>
   </div>
 </main>
 
@@ -258,7 +297,121 @@ $("reset-btn").addEventListener("click", async () => {
   refresh();
 });
 
+// ---------------- 修复回补 ----------------
+const BP_STATUS_LABEL = {
+  "applied": "已应用并新建提交", "no_change": "文件树未变，沿用原 SHA",
+  "conflict": "冲突", "head_changed": "分支头已变化",
+  "blocked": "未推进（另一分支受阻）", "skipped": "未处理",
+};
+const BP_STATE_LABEL = {
+  "success": ["成功：两条分支均已处理", "bp-ok"],
+  "conflict": ["失败：存在冲突，两条分支均未推进", "bp-bad"],
+  "head_changed": ["失败：准备期间分支头变化，两条分支均未推进", "bp-bad"],
+  "lock_failed": ["失败：无法加锁（可能已有回补在进行）", "bp-bad"],
+  "failed": ["失败：执行出错，两条分支均未推进", "bp-bad"],
+  "invalid": ["失败：入参不合法", "bp-bad"],
+};
+
+async function loadBackportOptions() {
+  const [cRes, bRes] = await Promise.all([
+    fetch("/api/commits"), fetch("/api/branches"),
+  ]);
+  const cData = await cRes.json();
+  const bData = await bRes.json();
+  const fixSel = $("bp-fix");
+  fixSel.innerHTML = "";
+  if (cData.error) { $("bp-error").textContent = cData.error; return; }
+  // 修复提交下拉：旧 -> 新，默认选最新提交
+  cData.commits.forEach(c => fixSel.add(new Option(`${c.short}  ${c.subject}`, c.sha)));
+  fixSel.selectedIndex = fixSel.options.length - 1;
+
+  const renderBranchSel = (sel, branches, preferIdx) => {
+    sel.innerHTML = "";
+    branches.forEach(b => {
+      const label = `${b.branch} @ ${b.short}${b.checked_out ? "（已检出，不可选）" : ""}`;
+      const opt = new Option(label, b.branch);
+      if (b.checked_out) opt.disabled = true;
+      sel.add(opt);
+    });
+    const pickable = branches.map((b, i) => ({b, i})).filter(x => !x.b.checked_out);
+    if (pickable.length > preferIdx) sel.selectedIndex = pickable[preferIdx].i;
+  };
+  if (bData.error) { $("bp-error").textContent = bData.error; return; }
+  renderBranchSel($("bp-branch-a"), bData.branches, 0);
+  renderBranchSel($("bp-branch-b"), bData.branches, 1);
+  window._bpBranches = bData.branches;
+}
+
+function renderBackport(data) {
+  const box = $("bp-result");
+  const err = $("bp-error");
+  err.textContent = "";
+  if (!data) {
+    box.innerHTML = `<span class="muted">尚未执行回补。</span>`;
+    return;
+  }
+  const [stateLabel, cls] = BP_STATE_LABEL[data.status] || [data.status, "bp-bad"];
+  let html = `<div class="bp-box"><div class="${cls}">${escapeHtml(stateLabel)}</div>`;
+  if (data.fix && typeof data.fix === "object" && data.fix.sha) {
+    html += `<div class="muted" style="margin-top:4px">修复提交：<code class="sha">${data.fix.short}</code> ${escapeHtml(data.fix.subject || "")}</div>`;
+  }
+  if (Array.isArray(data.branches) && data.branches.length) {
+    html += `<table><thead><tr><th>分支</th><th>受理时分支头</th><th>结果 SHA</th><th>状态</th></tr></thead><tbody>`;
+    for (const b of data.branches) {
+      const rowCls = b.status === "conflict" || b.status === "head_changed" ? "bp-bad"
+        : (b.status === "blocked" ? "bp-warn" : "bp-ok");
+      html += `<tr><td><code>${escapeHtml(b.branch)}</code></td>` +
+        `<td><code class="sha">${b.accepted_short}</code></td>` +
+        `<td>${b.result_short ? `<code class="sha">${b.result_short}</code>` : "—"}</td>` +
+        `<td class="${rowCls}">${BP_STATUS_LABEL[b.status] || b.status}` +
+        (b.detail ? ` <span class="muted">${escapeHtml(b.detail)}</span>` : "") +
+        `</td></tr>`;
+    }
+    html += "</tbody></table>";
+  }
+  if (data.blocked && data.blocked.length) {
+    html += `<div class="muted" style="margin-top:6px">受阻分支：${data.blocked.map(escapeHtml).join("、")}</div>`;
+  }
+  if (Array.isArray(data.conflict_files) && data.conflict_files.length) {
+    html += `<div class="bp-conflict">冲突文件：` +
+      data.conflict_files.map(f => `<code>${escapeHtml(f)}</code>`).join("、") + `</div>`;
+  }
+  if (data.reason && data.status !== "success") {
+    html += `<div class="error" style="margin-top:6px">${escapeHtml(data.reason)}</div>`;
+  }
+  box.innerHTML = html + "</div>";
+}
+
+$("bp-run").addEventListener("click", async () => {
+  const btn = $("bp-run");
+  btn.disabled = true;
+  $("bp-error").textContent = "";
+  try {
+    const res = await fetch("/api/backport", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        fix: $("bp-fix").value,
+        branch_a: $("bp-branch-a").value,
+        branch_b: $("bp-branch-b").value,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok && !data.status) $("bp-error").textContent = data.error || "回补失败";
+    renderBackport(data);
+    loadBackportOptions();  // 刷新分支头
+  } catch (e) {
+    $("bp-error").textContent = "请求失败: " + e;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 loadCommits().then(refresh);
+loadBackportOptions().then(async () => {
+  const st = await fetch("/api/backport/status");
+  const data = await st.json();
+  renderBackport(data.last_result);
+});
 setInterval(refresh, 1000);
 </script>
 </body>

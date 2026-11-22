@@ -18,6 +18,7 @@ RUN chmod +x scripts/*.sh
 ENV REPO_PATH=/data/sample-repo \
     CHECK_SCRIPT=/app/scripts/sample_check.sh \
     WORKTREE_ROOT=/data/worktrees \
+    BACKPORT_ROOT=/data/backport-worktrees \
     MAX_CONCURRENT=2 \
     PORT=8000
 

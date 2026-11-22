@@ -4,9 +4,10 @@ set -euo pipefail
 
 REPO_PATH="${REPO_PATH:-/data/sample-repo}"
 WORKTREE_ROOT="${WORKTREE_ROOT:-/data/worktrees}"
+BACKPORT_ROOT="${BACKPORT_ROOT:-/data/backport-worktrees}"
 PORT="${PORT:-8000}"
 
-mkdir -p "$(dirname "$REPO_PATH")" "$WORKTREE_ROOT"
+mkdir -p "$(dirname "$REPO_PATH")" "$WORKTREE_ROOT" "$BACKPORT_ROOT"
 
 if [ ! -d "$REPO_PATH/.git" ]; then
   echo "首次启动，生成样例仓库: $REPO_PATH"

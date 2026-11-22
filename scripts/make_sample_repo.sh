@@ -2,7 +2,7 @@
 # 生成一个带线性历史的本地样例仓库（提交时间/作者固定，SHA 可复现）。
 # 用法: make_sample_repo.sh <目标路径>
 #
-# 历史共 9 个提交（旧 -> 新）：
+# main 历史共 10 个提交（旧 -> 新）：
 #   1 Add calculator and tests        通过
 #   2 Add power function              通过
 #   3 Improve division error message  通过
@@ -12,6 +12,13 @@
 #   7 Restore module name             失败
 #   8 Add CLI interface               失败
 #   9 Bump version                    失败
+#  10 Fix factorial off-by-one        通过 ← 只有一个父提交的修复（回补素材）
+#
+# 另有四条未检出的本地维护分支（用于回补演示）：
+#   maint/1.0  从提交 5 拉出，含 factorial bug、不含修复 → 回补可干净应用
+#   maint/1.1  从提交 5 拉出，并在同一循环上做过维护线改动 → 回补单侧冲突
+#   maint/2.0  指向修复提交本身（文件树已含修复）→ 回补后文件树不变，沿用原 SHA
+#   maint/2.1  从提交 7 拉出（同样含 bug）→ 回补可干净应用，与 maint/1.0 组双成功
 set -euo pipefail
 
 REPO="${1:?用法: make_sample_repo.sh <目标路径>}"
@@ -158,5 +165,47 @@ cat > version.txt <<'EOF'
 EOF
 commit "Bump version"
 
+# 记录关键提交，供下面拉维护分支使用
+C5=$(git rev-parse HEAD~4)   # Add README（含 factorial bug）
+C7=$(git rev-parse HEAD~2)   # Restore module name（仍含 factorial bug）
+FIX_PARENT=$(git rev-parse HEAD)
+
+# --- 提交 10: 修复 factorial 差一（单父修复，回补素材） -----------------
+sed -i 's/range(1, n)/range(1, n + 1)/' calc.py
+commit "Fix factorial off-by-one"
+FIX=$(git rev-parse HEAD)
+
+# --- 维护分支（均保持未检出状态，最后回到 main） ------------------------
+# maint/1.0：从提交 5 拉出，含 bug，干净适用
+git branch maint/1.0 "$C5"
+
+# maint/2.1：从提交 7 拉出，同样含 bug、干净适用（与 maint/1.0 组成双成功演示）
+git branch maint/2.1 "$C7"
+
+# maint/2.0：直接指向修复提交，文件树已含修复 -> 回补为空改动，沿用原 SHA
+git branch maint/2.0 "$FIX"
+
+# maint/1.1：从提交 5 拉出，并在同一循环上做维护线自己的改动 -> 与修复冲突
+git checkout -q -b maint/1.1 "$C5"
+# 维护线保留 bug（range(1, n)），只把循环体改成自己的写法，使修复补丁
+# 的上下文不再一致 -> 回补在该分支上冲突
+python3 - <<'PY'
+src = open("calc.py").read()
+old = "    result = 1\n    for i in range(1, n):\n        result *= i\n    return result\n"
+new = ("    result = 1\n    # maintenance line: keep an explicit accumulator\n"
+       "    for i in range(1, n):\n        result = result * i\n    return result\n")
+assert old in src, "maint/1.1 基线内容与预期不符"
+open("calc.py", "w").write(src.replace(old, new))
+PY
+git add -A
+STEP=$((STEP + 1))
+export GIT_AUTHOR_DATE="@$((BASE + STEP * 60)) +0000"
+export GIT_COMMITTER_DATE="@$((BASE + STEP * 60)) +0000"
+git commit -q -m "maint: rewrite factorial accumulator"
+git checkout -q main
+
 echo "样例仓库已生成: $REPO"
 git log --oneline --reverse
+echo "--- 本地维护分支（均未检出）---"
+git branch -vv
+echo "--- 回补素材：修复提交 $FIX（父提交 $FIX_PARENT）---"
